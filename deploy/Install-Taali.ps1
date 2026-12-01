@@ -22,9 +22,34 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE." }
 }
 
+function Find-Python312 {
+    $ErrorActionPreference = 'Continue'
+    $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+    $onPath = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
+    $candidates = @(
+        @{ Path = $launcher.Source; Prefix = @('-3.12') }
+        @{ Path = (Join-Path $env:ProgramFiles 'Python312\python.exe'); Prefix = @() }
+        @{ Path = $onPath.Source; Prefix = @() }
+    )
+    foreach ($candidate in $candidates) {
+        if (-not $candidate.Path -or $candidate.Path -like '*\Microsoft\WindowsApps\*') { continue }
+        if (-not (Test-Path -LiteralPath $candidate.Path -PathType Leaf)) { continue }
+        $command = $candidate.Path
+        $probeArgs = $candidate.Prefix + @('-c', 'import sys; sys.exit(sys.version_info[:2] != (3, 12))')
+        & $command @probeArgs 2>$null
+        if ($LASTEXITCODE -eq 0) { return $candidate }
+    }
+    throw 'Python 3.12 was not found. Install the Windows x64 release for all users, then open a fresh elevated PowerShell. See deploy/Windows-Server-2025.md.'
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 if ($DashboardHtml) { $DashboardHtml = (Resolve-Path -LiteralPath $DashboardHtml).Path }
 Set-Location -LiteralPath $root
+
+$python = Join-Path $root '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $python)) { $python312 = Find-Python312 }
+$npm = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue
+if (-not $npm) { throw 'npm.cmd was not found. Install Node.js 24 LTS for all users, then open a fresh elevated PowerShell.' }
 
 # The scheduled task runs as SYSTEM. Only local administrators and SYSTEM can alter its files.
 Invoke-Checked 'icacls.exe' @(
@@ -43,15 +68,14 @@ if ($existing -and $existing.State -eq 'Running') {
     if ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running') { throw 'Existing task is still running.' }
 }
 
-$python = Join-Path $root '.venv\Scripts\python.exe'
-if (-not (Test-Path -LiteralPath $python)) {
-    Invoke-Checked 'py.exe' @('-3.12', '-m', 'venv', '.venv')
+if ($python312) {
+    Invoke-Checked $python312.Path ($python312.Prefix + @('-m', 'venv', '.venv'))
 }
 Invoke-Checked $python @('-m', 'pip', 'install', '-r', 'requirements.txt')
 Push-Location 'frontend'
 try {
-    Invoke-Checked 'npm.cmd' @('ci')
-    Invoke-Checked 'npm.cmd' @('run', 'build')
+    Invoke-Checked $npm.Source @('ci')
+    Invoke-Checked $npm.Source @('run', 'build')
 } finally { Pop-Location }
 
 $data = Join-Path $root 'data'
