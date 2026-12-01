@@ -72,8 +72,31 @@ $root = Split-Path -Parent $PSScriptRoot
 if ($DashboardHtml) { $DashboardHtml = (Resolve-Path -LiteralPath $DashboardHtml).Path }
 Set-Location -LiteralPath $root
 
+if ($Certificate) {
+    foreach ($pemPath in @($Certificate, $PrivateKey)) {
+        if (-not (Test-Path -LiteralPath $pemPath -PathType Leaf)) {
+            throw "TLS file not found: $pemPath. Supply the actual PEM paths. The scheduled task has not been stopped."
+        }
+    }
+    $Certificate = (Resolve-Path -LiteralPath $Certificate).Path
+    $PrivateKey = (Resolve-Path -LiteralPath $PrivateKey).Path
+}
+
 $python = Join-Path $root '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python)) { $python312 = Find-Python312 -ExplicitPath $PythonPath }
+if ($Certificate) {
+    $tlsPython = $python
+    $tlsArgs = @()
+    if ($python312) {
+        $tlsPython = $python312.Path
+        $tlsArgs = $python312.Prefix
+    }
+    Invoke-Checked $tlsPython ($tlsArgs + @(
+        '-c', 'import ssl,sys; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(sys.argv[1], sys.argv[2], password=lambda: bytes())',
+        $Certificate, $PrivateKey
+    ))
+}
+
 $npmPath = (Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue).Source
 if (-not $npmPath) { $npmPath = Join-Path $env:ProgramFiles 'nodejs\npm.cmd' }
 if (-not (Test-Path -LiteralPath $npmPath -PathType Leaf)) {
@@ -131,8 +154,8 @@ if (Test-Path -LiteralPath $configFile) {
     $config.sessionKey = [Convert]::ToBase64String($bytes)
 }
 if ($Certificate) {
-    $config.certificate = (Resolve-Path -LiteralPath $Certificate).Path
-    $config.privateKey = (Resolve-Path -LiteralPath $PrivateKey).Path
+    $config.certificate = $Certificate
+    $config.privateKey = $PrivateKey
 }
 $config | ConvertTo-Json | Set-Content -LiteralPath $configFile -Encoding UTF8
 
@@ -144,16 +167,16 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) 
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $taskPrincipal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName
 
-$firewallName = 'Taali HTTPS TCP 8096'
-if ($AllowedRemoteAddress) {
-    Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    New-NetFirewallRule -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8096 -RemoteAddress $AllowedRemoteAddress | Out-Null
-}
 $url = if ($config.certificate) { 'https://127.0.0.1:8096' } else { 'http://127.0.0.1:8096' }
 for ($attempt = 0; $attempt -lt 15; $attempt++) {
     # Probe loopback independently of the public certificate's hostname.
     $health = & curl.exe -k -f -s --max-time 2 "$url/api/health" 2>$null
     if ($LASTEXITCODE -eq 0 -and $health -match '"ok":true') {
+        $firewallName = 'Taali HTTPS TCP 8096'
+        if ($AllowedRemoteAddress) {
+            Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+            New-NetFirewallRule -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8096 -RemoteAddress $AllowedRemoteAddress | Out-Null
+        }
         Write-Host "Taali is running on port 8096. Task: $taskName"
         return
     }
