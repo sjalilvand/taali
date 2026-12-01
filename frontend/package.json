@@ -1,0 +1,7 @@
+{
+  "name": "taali-frontend",
+  "private": true,
+  "scripts": {"dev": "vite --host 127.0.0.1", "build": "vite build"},
+  "dependencies": {"@fontsource-variable/vazirmatn": "^5.2.6", "react": "^19.2.0", "react-dom": "^19.2.0"},
+  "devDependencies": {"@vitejs/plugin-react": "^5.1.1", "vite": "^7.3.1"}
+}

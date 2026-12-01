@@ -1,0 +1,60 @@
+# استقرار سامانه تعالی روی Windows Server 2025
+
+Git for Windows، Python 3.12 همراه با Python Launcher و Node.js 24 LTS را برای همهٔ کاربران نصب کنید. Python باید برای حساب SYSTEM در دسترس باشد. فایل HTML پیوست را با یک مسیر محلی مانند `C:\Taali-Input\dashboard.html` روی سرور بگذارید. دستورات زیر را در Windows PowerShell با **Run as administrator** اجرا کنید.
+
+## نصب از GitHub
+
+```powershell
+git clone --branch main https://github.com/sjalilvand/taali.git C:\Taali
+Set-Location C:\Taali
+```
+
+در صورت استفاده از بستهٔ ZIP، آن را در `C:\Taali` استخراج کنید و از دستور دوم ادامه دهید. اسکریپت نصب پوشهٔ اختصاصی سامانه را به حساب SYSTEM و مدیران محلی محدود می‌کند.
+
+## دسترسی از طریق شبکه روی پورت ۸۰۹۶
+
+یک گواهی معتبر TLS و کلید خصوصی PEM در مسیر محلی سرور آماده کنید. کلید خصوصی باید برای SYSTEM قابل خواندن باشد و دسترسی خواندن آن به مدیران و SYSTEM محدود باشد. برای باز کردن مستقیم `https://130.185.73.157:8096` گواهی باید همین IP را در SAN داشته باشد. با گواهی دامنه، از نام همان دامنه استفاده کنید و رکورد DNS را به IP سرور اشاره دهید.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\Install-Taali.ps1 `
+  -DashboardHtml 'C:\Taali-Input\dashboard.html' `
+  -Certificate 'C:\Taali-Certs\fullchain.pem' `
+  -PrivateKey 'C:\Taali-Certs\privkey.pem' `
+  -AllowedRemoteAddress 'Any'
+```
+
+`Any` دسترسی از هر IP را در فایروال ویندوز مجاز می‌کند. در صورت محدود بودن مخاطبان، به‌جای آن IP یا محدودهٔ شبکهٔ مجاز را وارد کنید. اگر ارائه‌دهندهٔ سرور فایروال جداگانه دارد، TCP 8096 را آنجا هم برای همان کاربران مجاز کنید.
+
+اسکریپت در نصب اول رمز مدیر را می‌پرسد. یک رمز قوی با دست‌کم ۱۶ نویسه تعیین کنید. برنامه با وظیفهٔ زمان‌بندی‌شدهٔ `Taali-8096` پس از راه‌اندازی مجدد ویندوز اجرا می‌شود. برای بررسی از دستگاه دیگر، نشانی HTTPS را با IP یا نام دامنهٔ منطبق با گواهی باز کنید و سپس وارد داشبورد شوید.
+
+## آزمایش محلی پیش از آماده شدن گواهی
+
+برای اولین نصب، از این دستور استفاده کنید. در این حالت سامانه فقط از داخل سرور در دسترس است و قاعدهٔ ورودی برای فایروال ایجاد نمی‌شود.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\Install-Taali.ps1 `
+  -DashboardHtml 'C:\Taali-Input\dashboard.html'
+Invoke-RestMethod http://127.0.0.1:8096/api/health
+```
+
+نشانی `http://127.0.0.1:8096` را روی خود سرور باز کنید. پس از تهیهٔ گواهی، دستور بخش HTTPS را اجرا کنید.
+
+## بررسی وضعیت و پشتیبان‌گیری
+
+```powershell
+Get-ScheduledTask -TaskName 'Taali-8096'
+Get-ScheduledTaskInfo -TaskName 'Taali-8096'
+Get-Content 'C:\Taali\data\server.log' -Tail 30
+```
+
+همهٔ مستندات و سوابق در `data\taali.sqlite3` هستند. برای بکاپ سازگار در حین اجرا از API پشتیبان‌گیری SQLite استفاده کنید.
+
+```powershell
+New-Item -ItemType Directory -Force C:\Taali-Backup | Out-Null
+icacls.exe 'C:\Taali-Backup' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+$env:TAALI_BACKUP = "C:\Taali-Backup\taali-$(Get-Date -Format yyyyMMdd-HHmmss).sqlite3"
+.\.venv\Scripts\python.exe -c "import os, sqlite3; source=sqlite3.connect('file:data/taali.sqlite3?mode=ro', uri=True); target=sqlite3.connect(os.environ['TAALI_BACKUP']); source.backup(target); target.close(); source.close()"
+Remove-Item Env:\TAALI_BACKUP
+```
+
+برای به‌روزرسانی، بکاپ بگیرید، `git pull --ff-only origin main` اجرا کنید و اسکریپت نصب را دوباره اجرا کنید. فایل تنظیمات، داده‌ها و مسیرهای گواهی موجود حفظ می‌شوند. برای تمدید گواهی پس از جایگزینی فایل‌ها، وظیفه را با `Stop-ScheduledTask` و سپس `Start-ScheduledTask` راه‌اندازی مجدد کنید.
