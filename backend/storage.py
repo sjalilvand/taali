@@ -38,6 +38,18 @@ CREATE TABLE IF NOT EXISTS history(
     at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS history_project ON history(project);
+CREATE TABLE IF NOT EXISTS task_updates(
+    id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id),
+    workflow TEXT NOT NULL, note TEXT NOT NULL,
+    at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS task_updates_task ON task_updates(task);
+CREATE TABLE IF NOT EXISTS reviews(
+    id INTEGER PRIMARY KEY, evidence INTEGER NOT NULL REFERENCES evidence(id),
+    status TEXT NOT NULL, relevance TEXT, approved INTEGER, note TEXT NOT NULL,
+    at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS reviews_evidence ON reviews(evidence);
 CREATE TABLE IF NOT EXISTS imports(name TEXT PRIMARY KEY);
 CREATE VIEW IF NOT EXISTS task_progress AS
 SELECT t.*, COALESCE((SELECT MAX(e.approved) FROM evidence e WHERE e.task=t.id
@@ -68,6 +80,19 @@ def initialize():
     with sqlite3.connect(DB) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {
+            "tasks": {"workflow": "TEXT NOT NULL DEFAULT 'planned'", "update_note": "TEXT NOT NULL DEFAULT ''"},
+            "evidence": {
+                "indicator": "TEXT REFERENCES indicators(code)", "explanation": "TEXT NOT NULL DEFAULT ''",
+                "assessment": "TEXT NOT NULL DEFAULT '{}'", "relevance": "TEXT",
+            },
+        }
+        for table, additions in columns.items():
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for column, definition in additions.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         conn.executemany("INSERT OR IGNORE INTO criteria VALUES (?,?)", enumerate((
             "فلسفه وجودی، چشم‌انداز و استراتژی", "فرهنگ سازمانی و رهبری",
             "تعامل با ذی‌نفعان", "خلق ارزش پایدار", "پیشبرد عملکرد و تحول",

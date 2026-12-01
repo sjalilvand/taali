@@ -1,4 +1,5 @@
 import hmac
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import date
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 
+from .relevance import assess, document_text
 from .storage import database, initialize, snapshot
 
 LIMIT = 20 * 1024 * 1024
@@ -95,9 +97,15 @@ class Task(Input):
     notes: Annotated[str, Field(max_length=4000)] = ""
 
 
+class TaskUpdate(Input):
+    workflow: Literal["planned", "active", "blocked"]
+    update_note: Annotated[str, Field(max_length=2000)] = ""
+
+
 class Review(Input):
     status: Literal["approved", "rejected"]
     approved: Percent | None = None
+    relevance: Literal["relevant", "partial", "unrelated"] | None = None
     note: Annotated[str, Field(max_length=2000)] = ""
 
 
@@ -155,9 +163,18 @@ secure = [Depends(session)]
 def dashboard():
     with database() as conn:
         return {
-            "projects": records(conn.execute("SELECT * FROM project_progress ORDER BY id")),
+            "projects": records(conn.execute("""SELECT p.*,
+                (SELECT COUNT(*) FROM task_progress t WHERE t.project=p.id AND t.progress=100) AS completed,
+                (SELECT COUNT(*) FROM task_progress t WHERE t.project=p.id AND t.progress<100
+                 AND t.due < date('now','+03:30')) AS overdue,
+                (SELECT COUNT(*) FROM tasks t JOIN evidence e ON e.task=t.id
+                 WHERE t.project=p.id AND e.status='pending') AS pending
+                FROM project_progress p ORDER BY p.id""")),
             "criteria": records(conn.execute("SELECT * FROM criteria ORDER BY id=0,id")),
             "indicators": records(conn.execute("SELECT * FROM indicators ORDER BY code")),
+            "review_queue": records(conn.execute("""SELECT e.id,e.name,e.created,t.title AS task,p.id AS project,p.title
+                FROM evidence e JOIN tasks t ON e.task=t.id JOIN projects p ON t.project=p.id
+                WHERE e.status='pending' ORDER BY e.id LIMIT 8""")),
             "pending": conn.execute("SELECT COUNT(*) FROM evidence WHERE status='pending'").fetchone()[0],
         }
 
@@ -175,6 +192,17 @@ def create_project(payload: Project):
     return {"id": project}
 
 
+@app.put("/api/projects/{project}", dependencies=secure)
+def update_project(project: int, payload: Project):
+    with database(write=True) as conn:
+        parent = project_exists(conn, project)
+        if payload.criterion != parent["criterion"]:
+            raise HTTPException(422, "معیار پروژه پس از ایجاد ثابت است.")
+        conn.execute("UPDATE projects SET title=?,owner=?,notes=? WHERE id=?",
+                     (payload.title, payload.owner, payload.notes, project))
+    return {"ok": True}
+
+
 @app.get("/api/projects/{project}", dependencies=secure)
 def get_project(project: int):
     with database() as conn:
@@ -183,6 +211,7 @@ def get_project(project: int):
         by_id = {task["id"]: task for task in tasks}
         for task in tasks:
             task["evidence"] = []
+            task["updates"] = []
             task["indicators"] = [task["indicator"]] if task["indicator"] else []
         for row in conn.execute(
             "SELECT ti.* FROM task_indicators ti JOIN tasks t ON t.id=ti.task WHERE t.project=? ORDER BY ti.indicator",
@@ -192,11 +221,27 @@ def get_project(project: int):
             if row["indicator"] not in codes:
                 codes.append(row["indicator"])
         for row in conn.execute(
-            """SELECT e.id,e.task,e.name,e.claimed,e.approved,e.status,e.note,e.created,e.reviewed
+            """SELECT u.* FROM task_updates u JOIN tasks t ON t.id=u.task
+            WHERE t.project=? ORDER BY u.id DESC""", (project,)
+        ):
+            by_id[row["task"]]["updates"].append(dict(row))
+        evidence_by_id = {}
+        for row in conn.execute(
+            """SELECT e.id,e.task,e.name,e.claimed,e.approved,e.status,e.note,e.created,e.reviewed,
+            e.indicator,e.explanation,e.assessment,e.relevance
             FROM evidence e JOIN tasks t ON t.id=e.task WHERE t.project=? ORDER BY e.id DESC""",
             (project,),
         ):
-            by_id[row["task"]]["evidence"].append(dict(row))
+            item = dict(row)
+            item["assessment"] = json.loads(row["assessment"])
+            item["reviews"] = []
+            evidence_by_id[row["id"]] = item
+            by_id[row["task"]]["evidence"].append(item)
+        for row in conn.execute(
+            """SELECT r.* FROM reviews r JOIN evidence e ON e.id=r.evidence
+            JOIN tasks t ON t.id=e.task WHERE t.project=? ORDER BY r.id DESC""", (project,)
+        ):
+            evidence_by_id[row["evidence"]]["reviews"].append(dict(row))
         history = records(conn.execute("SELECT at,progress FROM history WHERE project=? ORDER BY id", (project,)))
     return {**result, "tasks": tasks, "history": history}
 
@@ -229,24 +274,62 @@ def update_task(task: int, payload: Task):
     return {"ok": True}
 
 
-def save_evidence(task, name, body, claimed):
+@app.put("/api/tasks/{task}/workflow", dependencies=secure)
+def update_workflow(task: int, payload: TaskUpdate):
     with database(write=True) as conn:
-        if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task,)).fetchone():
+        updated = conn.execute("UPDATE tasks SET workflow=?,update_note=? WHERE id=?",
+                               (payload.workflow, payload.update_note, task))
+        if not updated.rowcount:
             raise HTTPException(404, "فعالیت پیدا نشد.")
-        evidence = conn.execute("INSERT INTO evidence(task,name,body,claimed) VALUES(?,?,?,?)",
-                                (task, name, body, claimed)).lastrowid
+        conn.execute("INSERT INTO task_updates(task,workflow,note) VALUES(?,?,?)",
+                     (task, payload.workflow, payload.update_note))
+    return {"ok": True}
+
+
+def save_evidence(task, name, body, claimed, indicator, explanation):
+    extracted = document_text(name, body) if indicator else ""
+    with database(write=True) as conn:
+        parent = conn.execute("""SELECT t.indicator,p.criterion FROM tasks t
+                              JOIN projects p ON p.id=t.project WHERE t.id=?""", (task,)).fetchone()
+        if parent is None:
+            raise HTTPException(404, "فعالیت پیدا نشد.")
+        links = {row[0] for row in conn.execute("SELECT indicator FROM task_indicators WHERE task=?", (task,))}
+        if parent["indicator"]:
+            links.add(parent["indicator"])
+        has_indicators = links or conn.execute("SELECT 1 FROM indicators WHERE criterion=? LIMIT 1", (parent["criterion"],)).fetchone()
+        if has_indicators and not indicator:
+            raise HTTPException(422, "شاخص و شرح ارتباط مستند را مشخص کنید.")
+        result = {}
+        if indicator:
+            if links and indicator not in links:
+                raise HTTPException(422, "شاخص باید از بندهای مرتبط با فعالیت باشد.")
+            if not links:
+                verify_indicator(conn, indicator, parent["criterion"])
+            if not explanation.strip():
+                raise HTTPException(422, "توضیح دهید مستند چگونه شاخص را پوشش می‌دهد.")
+            target = conn.execute("SELECT title,detail FROM indicators WHERE code=?", (indicator,)).fetchone()
+            result = assess(target["title"], target["detail"], name, explanation, extracted)
+        evidence = conn.execute(
+            """INSERT INTO evidence(task,name,body,claimed,indicator,explanation,assessment)
+            VALUES(?,?,?,?,?,?,?)""",
+            (task, name, body, claimed, indicator, explanation.strip(), json.dumps(result, ensure_ascii=False)),
+        ).lastrowid
     return {"id": evidence}
 
 
 @app.post("/api/tasks/{task}/evidence", status_code=201, dependencies=secure)
-async def upload_evidence(task: int, file: Annotated[UploadFile, File()], claimed: Annotated[int, Form(ge=0, le=100)]):
+async def upload_evidence(
+    task: int, file: Annotated[UploadFile, File()], claimed: Annotated[int, Form(ge=0, le=100)],
+    indicator: Annotated[str | None, Form(max_length=250)] = None,
+    explanation: Annotated[str, Form(max_length=2000)] = "",
+):
     name = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     if len(name) > 200 or any(ord(char) < 32 or ord(char) == 127 for char in name) or Path(name).suffix.lower() not in EXTENSIONS:
         raise HTTPException(422, "نام یا نوع فایل پشتیبانی نمی‌شود.")
     body = await file.read(LIMIT + 1)
     if not body or len(body) > LIMIT:
         raise HTTPException(413, "حجم فایل باید بین ۱ بایت و ۲۰ مگابایت باشد.")
-    return await run_in_threadpool(save_evidence, task, name, body, claimed)
+    return await run_in_threadpool(save_evidence, task, name, body, claimed, indicator, explanation)
 
 
 @app.get("/api/evidence/{evidence}/download", dependencies=secure)
@@ -267,13 +350,21 @@ def review(evidence: int, payload: Review):
         raise HTTPException(422, "برای تأیید، درصد پیشرفت را وارد کنید.")
     with database(write=True) as conn:
         row = conn.execute(
-            "SELECT t.project,e.status FROM evidence e JOIN tasks t ON t.id=e.task WHERE e.id=?", (evidence,)
+            "SELECT t.project,e.status,e.indicator FROM evidence e JOIN tasks t ON t.id=e.task WHERE e.id=?", (evidence,)
         ).fetchone()
         if row is None:
             raise HTTPException(404, "مستند پیدا نشد.")
-        conn.execute("""UPDATE evidence SET status=?,approved=?,note=?,
+        if row["indicator"] and not payload.relevance:
+            raise HTTPException(422, "نظر خود را دربارهٔ ارتباط مستند با شاخص ثبت کنید.")
+        if payload.status == "approved" and payload.relevance == "unrelated":
+            raise HTTPException(422, "مستند نامرتبط قابل تأیید نیست.")
+        if (payload.status == "rejected" or payload.relevance == "partial") and not payload.note.strip():
+            raise HTTPException(422, "دلیل رد یا محدودهٔ پوشش مستند را بنویسید.")
+        conn.execute("""UPDATE evidence SET status=?,approved=?,note=?,relevance=?,
                      reviewed=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?""",
-                     (payload.status, payload.approved, payload.note, evidence))
+                     (payload.status, payload.approved, payload.note, payload.relevance, evidence))
+        conn.execute("INSERT INTO reviews(evidence,status,relevance,approved,note) VALUES(?,?,?,?,?)",
+                     (evidence, payload.status, payload.relevance, payload.approved, payload.note))
         snapshot(conn, row["project"])
     return {"ok": True}
 
