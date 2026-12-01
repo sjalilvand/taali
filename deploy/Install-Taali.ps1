@@ -3,6 +3,7 @@ param(
     [string]$DashboardHtml,
     [string]$Certificate,
     [string]$PrivateKey,
+    [string]$PythonPath,
     [string]$AllowedRemoteAddress
 )
 
@@ -23,23 +24,48 @@ function Invoke-Checked {
 }
 
 function Find-Python312 {
+    param([string]$ExplicitPath)
     $ErrorActionPreference = 'Continue'
-    $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
-    $onPath = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
-    $candidates = @(
-        @{ Path = $launcher.Source; Prefix = @('-3.12') }
-        @{ Path = (Join-Path $env:ProgramFiles 'Python312\python.exe'); Prefix = @() }
-        @{ Path = $onPath.Source; Prefix = @() }
-    )
+    if ($ExplicitPath) {
+        $resolved = (Resolve-Path -LiteralPath $ExplicitPath -ErrorAction Stop).Path
+        $candidates = @(@{ Path = $resolved; Prefix = @() })
+    } else {
+        $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+        $onPath = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
+        $candidates = @(
+            @{ Path = $launcher.Source; Prefix = @('-3.12') }
+            @{ Path = (Join-Path $env:ProgramFiles 'Python312\python.exe'); Prefix = @() }
+            @{ Path = $onPath.Source; Prefix = @() }
+        )
+        foreach ($key in @(
+            'HKLM:\SOFTWARE\Python\PythonCore\3.12\InstallPath',
+            'HKCU:\SOFTWARE\Python\PythonCore\3.12\InstallPath',
+            'HKLM:\SOFTWARE\WOW6432Node\Python\PythonCore\3.12\InstallPath'
+        )) {
+            $entry = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
+            if ($entry) {
+                $executable = $entry.GetValue('ExecutablePath')
+                if (-not $executable -and $entry.GetValue('')) {
+                    $executable = Join-Path ($entry.GetValue('')) 'python.exe'
+                }
+                $candidates += @{ Path = $executable; Prefix = @() }
+            }
+        }
+        if ($env:LOCALAPPDATA) {
+            $candidates += @{ Path = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'); Prefix = @() }
+        }
+    }
+
     foreach ($candidate in $candidates) {
         if (-not $candidate.Path -or $candidate.Path -like '*\Microsoft\WindowsApps\*') { continue }
         if (-not (Test-Path -LiteralPath $candidate.Path -PathType Leaf)) { continue }
         $command = $candidate.Path
-        $probeArgs = $candidate.Prefix + @('-c', 'import sys; sys.exit(sys.version_info[:2] != (3, 12))')
-        & $command @probeArgs 2>$null
-        if ($LASTEXITCODE -eq 0) { return $candidate }
+        $probeArgs = $candidate.Prefix + @('--version')
+        $version = & $command @probeArgs 2>$null
+        if ($LASTEXITCODE -eq 0 -and $version -match '^Python 3\.12\.') { return $candidate }
     }
-    throw 'Python 3.12 was not found. Install the Windows x64 release for all users, then open a fresh elevated PowerShell. See deploy/Windows-Server-2025.md.'
+    if ($ExplicitPath) { throw "The specified -PythonPath did not run Python 3.12: $ExplicitPath" }
+    throw 'Python 3.12 was not found. If already installed, pass -PythonPath with the full path to python.exe.'
 }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -47,9 +73,13 @@ if ($DashboardHtml) { $DashboardHtml = (Resolve-Path -LiteralPath $DashboardHtml
 Set-Location -LiteralPath $root
 
 $python = Join-Path $root '.venv\Scripts\python.exe'
-if (-not (Test-Path -LiteralPath $python)) { $python312 = Find-Python312 }
-$npm = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue
-if (-not $npm) { throw 'npm.cmd was not found. Install Node.js 24 LTS for all users, then open a fresh elevated PowerShell.' }
+if (-not (Test-Path -LiteralPath $python)) { $python312 = Find-Python312 -ExplicitPath $PythonPath }
+$npmPath = (Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue).Source
+if (-not $npmPath) { $npmPath = Join-Path $env:ProgramFiles 'nodejs\npm.cmd' }
+if (-not (Test-Path -LiteralPath $npmPath -PathType Leaf)) {
+    throw 'npm.cmd was not found. If Node.js is already installed, add its installation directory to PATH or open a fresh elevated PowerShell.'
+}
+$env:Path = "$(Split-Path -Parent $npmPath);$env:Path"
 
 # The scheduled task runs as SYSTEM. Only local administrators and SYSTEM can alter its files.
 Invoke-Checked 'icacls.exe' @(
@@ -74,8 +104,8 @@ if ($python312) {
 Invoke-Checked $python @('-m', 'pip', 'install', '-r', 'requirements.txt')
 Push-Location 'frontend'
 try {
-    Invoke-Checked $npm.Source @('ci')
-    Invoke-Checked $npm.Source @('run', 'build')
+    Invoke-Checked $npmPath @('ci')
+    Invoke-Checked $npmPath @('run', 'build')
 } finally { Pop-Location }
 
 $data = Join-Path $root 'data'

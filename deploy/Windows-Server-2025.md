@@ -2,6 +2,8 @@
 
 Git for Windows، Python 3.12 نسخهٔ Windows x64 و Node.js 24 LTS را برای همهٔ کاربران نصب کنید. در نصب Python گزینه‌های **Install for all users** و **Add Python to PATH** را فعال کنید. Python باید برای حساب SYSTEM در دسترس باشد. اسکریپت نصب از Python Launcher یا `python.exe` نسخهٔ ۳٫۱۲ استفاده می‌کند. پس از نصب پیش‌نیازها یک پنجرهٔ PowerShell تازه باز کنید. [نصب‌کنندهٔ رسمی Python برای Windows x64](https://www.python.org/downloads/release/python-31210/) · [Node.js LTS](https://nodejs.org/en/download) فایل HTML پیوست را با یک مسیر محلی مانند `C:\Taali-Input\dashboard.html` روی سرور بگذارید. دستورات زیر را در Windows PowerShell با **Run as administrator** اجرا کنید.
 
+اگر Python 3.12 نصب است، اسکریپت مسیر ثبت‌شده در رجیستری ویندوز را هم بررسی می‌کند. در صورت نیاز می‌توانید مسیر کامل فایل اجرایی را با `-PythonPath 'D:\Python312\python.exe'` به دستور نصب اضافه کنید.
+
 ## نصب از GitHub
 
 ```powershell
