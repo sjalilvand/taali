@@ -15,5 +15,7 @@ if ($config.certificate) {
     )
 }
 $log = Join-Path $root 'data\server.log'
+# Windows PowerShell can surface redirected native stderr as non-terminating errors.
+$ErrorActionPreference = 'Continue'
 & (Join-Path $root '.venv\Scripts\python.exe') @serverArgs 2>> $log
 exit $LASTEXITCODE

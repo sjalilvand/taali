@@ -98,7 +98,7 @@ if ($AllowedRemoteAddress) {
 $url = if ($config.certificate) { 'https://127.0.0.1:8096' } else { 'http://127.0.0.1:8096' }
 for ($attempt = 0; $attempt -lt 15; $attempt++) {
     # Probe loopback independently of the public certificate's hostname.
-    $health = & curl.exe -k -f -sS --max-time 2 "$url/api/health" 2>$null
+    $health = & curl.exe -k -f -s --max-time 2 "$url/api/health" 2>$null
     if ($LASTEXITCODE -eq 0 -and $health -match '"ok":true') {
         Write-Host "Taali is running on port 8096. Task: $taskName"
         return

@@ -188,7 +188,9 @@ def get_project(project: int):
             "SELECT ti.* FROM task_indicators ti JOIN tasks t ON t.id=ti.task WHERE t.project=? ORDER BY ti.indicator",
             (project,),
         ):
-            by_id[row["task"]]["indicators"].append(row["indicator"])
+            codes = by_id[row["task"]]["indicators"]
+            if row["indicator"] not in codes:
+                codes.append(row["indicator"])
         for row in conn.execute(
             """SELECT e.id,e.task,e.name,e.claimed,e.approved,e.status,e.note,e.created,e.reviewed
             FROM evidence e JOIN tasks t ON t.id=e.task WHERE t.project=? ORDER BY e.id DESC""",
