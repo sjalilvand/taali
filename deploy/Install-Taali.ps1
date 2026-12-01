@@ -4,6 +4,7 @@ param(
     [string]$Certificate,
     [string]$PrivateKey,
     [string]$PythonPath,
+    [switch]$AllowHttp,
     [string]$AllowedRemoteAddress
 )
 
@@ -13,8 +14,14 @@ $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script in an elevated PowerShell window.'
 }
-if ([bool]$Certificate -ne [bool]$PrivateKey -or ($AllowedRemoteAddress -and -not $Certificate)) {
-    throw 'Provide both PEM files for HTTPS. An inbound firewall rule requires HTTPS.'
+if ([bool]$Certificate -ne [bool]$PrivateKey) {
+    throw 'Provide both PEM files for HTTPS.'
+}
+if ($AllowHttp -and ($Certificate -or -not $AllowedRemoteAddress)) {
+    throw 'Use -AllowHttp with -AllowedRemoteAddress and without PEM files.'
+}
+if ($AllowedRemoteAddress -and -not ($Certificate -or $AllowHttp)) {
+    throw 'An inbound firewall rule requires explicit HTTPS or -AllowHttp.'
 }
 
 function Invoke-Checked {
@@ -156,6 +163,12 @@ if (Test-Path -LiteralPath $configFile) {
 if ($Certificate) {
     $config.certificate = $Certificate
     $config.privateKey = $PrivateKey
+    $config | Add-Member -NotePropertyName publicHttp -NotePropertyValue $false -Force
+}
+if ($AllowHttp) {
+    $config.certificate = ''
+    $config.privateKey = ''
+    $config | Add-Member -NotePropertyName publicHttp -NotePropertyValue $true -Force
 }
 $config | ConvertTo-Json | Set-Content -LiteralPath $configFile -Encoding UTF8
 
@@ -172,10 +185,15 @@ for ($attempt = 0; $attempt -lt 15; $attempt++) {
     # Probe loopback independently of the public certificate's hostname.
     $health = & curl.exe -k -f -s --max-time 2 "$url/api/health" 2>$null
     if ($LASTEXITCODE -eq 0 -and $health -match '"ok":true') {
-        $firewallName = 'Taali HTTPS TCP 8096'
         if ($AllowedRemoteAddress) {
-            Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-            New-NetFirewallRule -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8096 -RemoteAddress $AllowedRemoteAddress | Out-Null
+            $firewallName = 'Taali TCP 8096'
+            $existingRule = Get-NetFirewallRule -Name 'Taali-8096-Inbound' -ErrorAction SilentlyContinue
+            if ($existingRule) {
+                $existingRule | Set-NetFirewallRule -RemoteAddress $AllowedRemoteAddress -Enabled True
+            } else {
+                New-NetFirewallRule -Name 'Taali-8096-Inbound' -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8096 -RemoteAddress $AllowedRemoteAddress | Out-Null
+            }
+            Get-NetFirewallRule -DisplayName 'Taali HTTPS TCP 8096' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
         }
         Write-Host "Taali is running on port 8096. Task: $taskName"
         return
